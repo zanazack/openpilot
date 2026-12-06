@@ -51,6 +51,8 @@ LAT_SMOOTH_SECONDS = 0.0
 LONG_SMOOTH_SECONDS = 0.3
 MIN_LAT_CONTROL_SPEED = 0.3
 BIG_MODEL_TIMEOUT = 60
+# "host:port" of an intel-chestnut compute node: env var, or the one-line file /data/intel_node (delete it to disable)
+INTEL_NODE = os.getenv('INTEL_NODE') or (open('/data/intel_node').read().strip() if os.path.exists('/data/intel_node') else None)
 
 
 def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.ModelDataV2.Action,
@@ -311,6 +313,13 @@ def main(demo=False):
   if model is None:
     model = small_model
   assert model is not None
+  intel_model = None
+  if INTEL_NODE and not CHESTNUT:
+    try:
+      from openpilot.selfdrive.modeld.intel_remote import IntelRemoteModelState
+      intel_model = IntelRemoteModelState(cam_w, cam_h, INTEL_NODE, small_model, connect=False)  # attaches in the background
+    except Exception:
+      cloudlog.exception("intel node unavailable, using on-device model")
   params.put_bool("ChestnutLoading", False)
   cloudlog.warning(f"models loaded in {time.monotonic() - st:.1f}s, modeld starting")
 
@@ -430,6 +439,13 @@ def main(demo=False):
       'action_t': np.array([lat_action_t, long_action_t], dtype=np.float32),
     }
 
+    if intel_model is not None and model is not intel_model and intel_model.try_recover():
+      model = intel_model  # node is back: leave the on-device fallback model
+      run_count = 0
+    if intel_model is not None:
+      intel_model.frame_ids = (meta_main.frame_id, meta_extra.frame_id)  # node: frozen camera vs. the same frame sent twice
+      intel_model.capture_ns = meta_main.timestamp_eof  # camera capture time, sent as-is in the INFER header (observe-only)
+
     mt1 = time.perf_counter()
     try:
       send_chestnut = (chestnut_state is not None and
@@ -440,7 +456,10 @@ def main(demo=False):
         raise
       # fallback to small model
       cloudlog.exception("big model failed, fall back to small")
-      params.put_bool("ChestnutActive", False)
+      if model is intel_model:
+        intel_model.note_fallback()  # the reason is on screen (intelNodeFallback); not a big-model failure, so no soft disable
+      else:
+        params.put_bool("ChestnutActive", False)
       model = small_model
       assert model is not None
       if chestnut_state is not None:
@@ -463,6 +482,8 @@ def main(demo=False):
                      publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
                      frame_drop_ratio, meta_main.timestamp_eof, model_execution_time, extrinsics_calibration_seen)
       modelv2_send.modelV2.big = model.chestnut
+      if intel_model is not None:
+        intel_model.note_publish(model is intel_model, meta_main.frame_id)  # logs the first on-device modelV2 after a fallback
 
       desire_state = modelv2_send.modelV2.meta.desireState
       l_lane_change_prob = desire_state[log.Desire.laneChangeLeft]

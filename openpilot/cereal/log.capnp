@@ -130,6 +130,19 @@ struct OnroadEvent @0xc4fa6047f024e718 {
     excessiveActuation @96;
     bigModelLoading @100;
     bigModelFailed @102;
+    # Intel compute node (intel_chestnut openpilot_overlay patch 0009): informational, never above Priority.LOWER
+    intelNodeFallback @106;
+    intelNodeRestored @107;
+    intelDriverAlert @108;
+    intelInterventionPrompt @109;
+    # lateral only up to 80 mph (intel_chestnut patch 0010, decision D-26)
+    speedCapTakeOver @110;
+    speedCapSteerOff @111;
+    speedCapResumed @112;
+    # Intel node hazard detector (patch 0011, D-24): pedestrian / animal / obstacle ahead; alerts only, never a brake
+    intelHazardCritical @113;
+    intelHazardWarning @114;
+    intelHazardUnavailable @115;
 
     lowBatteryDEPRECATED @40;
     soundsUnavailableDEPRECATED @47;

@@ -13,12 +13,14 @@ from openpilot.common.swaglog import cloudlog
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.vehicle_model import VehicleModel
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
+from openpilot.selfdrive.controls.lib.speed_cap import SpeedCap, speed_cap_enabled
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
 from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
 from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle, STEER_ANGLE_SATURATION_THRESHOLD
 from openpilot.selfdrive.controls.lib.latcontrol_curvature import LatControlCurvature
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
+from openpilot.selfdrive.controls.lib.parking_mode import ParkingController, now_ns, parking_engaged, parking_supported
 from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 
@@ -51,6 +53,7 @@ class Controls:
     self.calibrated_pose: Pose | None = None
 
     self.LoC = LongControl(self.CP)
+    self.speed_cap = SpeedCap() if speed_cap_enabled() else None
     self.VM = VehicleModel(self.CP)
     self.LaC: LatControl
     if self.CP.steerControlType == car.CarParams.SteerControlType.angle:
@@ -61,6 +64,8 @@ class Controls:
       self.LaC = LatControlPID(self.CP, self.CI, DT_CTRL)
     elif self.CP.lateralTuning.which() == 'torque':
       self.LaC = LatControlTorque(self.CP, self.CI, DT_CTRL)
+
+    self.parking = ParkingController() if parking_supported(self.CP) else None
 
   def update(self):
     self.sm.update(15)
@@ -101,6 +106,16 @@ class Controls:
                    (not standstill or self.CP.steerAtStandstill)
     CC.longActive = CC.enabled and not any(e.overrideLongitudinal for e in self.sm['onroadEvents']) and self.CP.openpilotLongitudinalControl
 
+    park = None
+    if self.parking is not None:
+      gear_dir = 1 if CS.gearShifter == car.CarState.GearShifter.drive else -1 if CS.gearShifter == car.CarState.GearShifter.reverse else 0
+      park = self.parking.update(now_ns(), parking_engaged(CC.enabled, CS.cruiseState.enabled), CS.vEgo, CS.standstill, gear_dir,
+                                 CS.steeringAngleDeg, CS.steeringRateDeg, self.curvature,
+                                 lambda c: math.degrees(self.VM.get_steer_from_curvature(-c, CS.vEgo, lp.roll)) + lp.angleOffsetDeg)
+      if park.active:
+        # parking steers below 0.3 m/s, at standstill and in reverse
+        CC.latActive = park.lat_active and self.sm['selfdriveState'].active and not CS.steerFaultTemporary and not CS.steerFaultPermanent
+
     actuators = CC.actuators
     actuators.longControlState = self.LoC.long_control_state
 
@@ -108,6 +123,12 @@ class Controls:
     if model_v2.meta.laneChangeState != LaneChangeState.off:
       CC.leftBlinker = model_v2.meta.laneChangeDirection == LaneChangeDirection.left
       CC.rightBlinker = model_v2.meta.laneChangeDirection == LaneChangeDirection.right
+
+    # lateral only up to 80 mph (D-26): held off above it, ramped down when the speed passes it while steering; never long
+    torque_scale = 1.0
+    if self.speed_cap is not None:
+      cap = self.speed_cap.update(self.sm.frame * DT_CTRL, CS.vEgo, CC.latActive)
+      CC.latActive, torque_scale = cap.lat_active, cap.torque_scale
 
     if not CC.latActive:
       self.LaC.reset()
@@ -117,6 +138,8 @@ class Controls:
     # accel PID loop
     pid_accel_limits = self.CI.get_pid_accel_limits(self.CP, CS.vEgo, CS.vCruise * CV.KPH_TO_MS)
     actuators.accel = float(self.LoC.update(CC.longActive, CS, long_plan.aTarget, long_plan.shouldStop, pid_accel_limits))
+    if park is not None and park.active and CC.longActive:
+      actuators.accel = park.accel
 
     # Steering PID loop and lateral MPC
     # Reset desired curvature to current to avoid violating the limits on engage
@@ -125,12 +148,17 @@ class Controls:
     else:
       new_desired_curvature = model_v2.action.desiredCurvature if CC.latActive else self.curvature
     self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, self.desired_curvature, new_desired_curvature, lp.roll)
+    parking_lat = park is not None and park.active
+    if parking_lat:
+      self.desired_curvature, curvature_limited = park.curvature, False
     lat_delay = self.sm["lateralDelay"].lateralDelay + LAT_SMOOTH_SECONDS
 
     actuators.curvature = self.desired_curvature
-    steer, lateral_output, lac_log = self.LaC.update(CC.latActive, CS, self.VM, lp,
+    steer, lateral_output, lac_log = self.LaC.update(CC.latActive and not parking_lat, CS, self.VM, lp,
                                                      self.steer_limited_by_safety, self.desired_curvature,
                                                      curvature_limited, lat_delay)
+    if parking_lat:
+      steer, lateral_output = (park.torque if CC.latActive else 0.), park.angle_deg
     actuators.torque = float(steer)
     if self.CP.steerControlType == car.CarParams.SteerControlType.curvature:
       actuators.curvature = float(lateral_output)
@@ -145,6 +173,9 @@ class Controls:
       if not math.isfinite(attr):
         cloudlog.error(f"actuators.{p} not finite {actuators.to_dict()}")
         setattr(actuators, p, 0.0)
+
+    if torque_scale < 1.0:
+      actuators.torque = float(actuators.torque * torque_scale)
 
     return CC, lac_log
 
