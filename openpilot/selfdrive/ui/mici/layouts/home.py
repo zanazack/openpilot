@@ -12,6 +12,7 @@ from openpilot.system.ui.widgets.icon_widget import IconWidget
 from openpilot.system.ui.widgets.label import UnifiedLabel, gui_label
 from openpilot.system.ui.lib.application import gui_app, FontWeight, MousePos, TextAlignment, TextAlignmentVertical
 from openpilot.selfdrive.ui.ui_state import ui_state, ChestnutState
+from openpilot.selfdrive.modeld.intel_node_config import read_intel_node
 from openpilot.common.version import RELEASE_BRANCHES
 
 HEAD_BUTTON_FONT_SIZE = 40
@@ -260,9 +261,11 @@ class MiciHomeLayout(Widget):
     chestnut_state = ui_state.chestnut_state
     chestnut_failed = chestnut_state in (ChestnutState.UNCOMPILED, ChestnutState.FAILED)
     self._usb_icon.set_visible(usb_connected and usb_unknown and not chestnut_failed)
+    # A bare AUX cable is the X9 link on this build, not a chestnut. No green GPU icon for it.
+    cable_as_chestnut = usb_connected and not read_intel_node()
     self._chestnut_icon.set_visible(not usb_unknown and chestnut_state not in
                                     (ChestnutState.LOADING, ChestnutState.UNCOMPILED, ChestnutState.FAILED) and
-                                    (usb_connected or chestnut_state in (ChestnutState.READY, ChestnutState.ACTIVE)))
+                                    (cable_as_chestnut or chestnut_state in (ChestnutState.READY, ChestnutState.ACTIVE)))
     self._chestnut_loading_icon.set_visible(not usb_unknown and chestnut_state == ChestnutState.LOADING)
     self._chestnut_loading_icon.set_opacity(0.35 + 0.65 * (0.5 - 0.5 * math.cos(rl.get_time() * 6.0)))
     self._chestnut_failed_icon.set_visible(chestnut_failed)

@@ -44,6 +44,7 @@ from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_driving_model_data, fill_pose_msg, PublishState
 from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
 from openpilot.selfdrive.modeld.helpers import MODELS_DIR, chestnut_present, chestnut_compiled, modeld_pkl_path, load_oob, wait_for_chestnut
+from openpilot.selfdrive.modeld.intel_node_config import read_intel_node, use_local_chestnut
 
 SEND_RAW_PRED = os.getenv('SEND_RAW_PRED')
 
@@ -51,8 +52,9 @@ LAT_SMOOTH_SECONDS = 0.0
 LONG_SMOOTH_SECONDS = 0.3
 MIN_LAT_CONTROL_SPEED = 0.3
 BIG_MODEL_TIMEOUT = 60
-# "host:port" of an intel-chestnut compute node: env var, or the one-line file /data/intel_node (delete it to disable)
-INTEL_NODE = os.getenv('INTEL_NODE') or (open('/data/intel_node').read().strip() if os.path.exists('/data/intel_node') else None)
+# "host:port" of the Intel node. Env INTEL_NODE if set, else /data/intel_node when it
+# has a host:port, else 192.168.77.2:5599. A missing or empty file still uses the X9.
+INTEL_NODE = read_intel_node()
 
 
 def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.ModelDataV2.Action,
@@ -247,8 +249,8 @@ class ModelState:
 def main(demo=False):
   cloudlog.warning("modeld init")
 
-  # a cable is a chestnut on its way, unless a USB host is on it
-  CHESTNUT = chestnut_compiled() and (chestnut_present() or (cable_connected() and not usb_host_connected()))
+  # A real chestnut USB id uses the local model. A bare AUX cable is the X9 link, not a chestnut, while INTEL_NODE is set.
+  CHESTNUT = use_local_chestnut(chestnut_compiled(), chestnut_present(), cable_connected(), usb_host_connected(), INTEL_NODE)
   if CHESTNUT:
     from tinygrad.runtime.ops_amd import AMDDevice
     AMDDevice.wait_timeout_ms = 3000
