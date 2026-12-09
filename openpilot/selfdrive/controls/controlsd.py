@@ -231,9 +231,8 @@ class Controls:
     cs.upAccelCmd = float(self.LoC.pid.p)
     cs.uiAccelCmd = float(self.LoC.pid.i)
     cs.ufAccelCmd = float(self.LoC.pid.f)
-    from openpilot.selfdrive.monitoring.dm_switch import dm_force_decel
-    cs.forceDecel = dm_force_decel(self.sm['driverMonitoringState'].noResponseForceDecel,
-                                   self.sm['selfdriveState'].state == State.softDisabling)
+    cs.forceDecel = bool(self.sm['driverMonitoringState'].noResponseForceDecel or
+                         (self.sm['selfdriveState'].state == State.softDisabling))
 
     # trigger the car's stock driver monitoring escalation
     CC.driverMonitoringEscalation = cs.forceDecel

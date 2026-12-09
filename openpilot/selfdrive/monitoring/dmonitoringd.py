@@ -3,7 +3,6 @@ import openpilot.cereal.messaging as messaging
 from openpilot.common.params import Params
 from openpilot.common.realtime import config_realtime_process
 from openpilot.selfdrive.monitoring.policy import DriverMonitoring
-from openpilot.selfdrive.monitoring.dm_switch import published_actions
 
 
 def dmonitoringd_thread():
@@ -31,13 +30,6 @@ def dmonitoringd_thread():
 
     # publish
     dat = DM.get_state_packet(valid=valid)
-    mon = dat.driverMonitoringState
-    level, lockout, always_on_lockout, no_response = published_actions(
-      mon.alertLevel, mon.lockout, mon.alwaysOnLockout, mon.noResponseForceDecel)
-    mon.alertLevel = level
-    mon.lockout = lockout
-    mon.alwaysOnLockout = always_on_lockout
-    mon.noResponseForceDecel = no_response
     pm.send('driverMonitoringState', dat)
 
     # load live always-on toggle

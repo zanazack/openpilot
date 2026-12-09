@@ -226,22 +226,28 @@ class SelfdriveD:
     if not self.CP.pcmCruise and CS.vCruise > 250 and resume_pressed:
       self.events.add(EventName.resumeBlocked)
 
-    # Handle DM. Actions stay off while DRIVER_MONITORING_ENABLED is False (dm_switch.py).
-    from openpilot.selfdrive.monitoring.dm_switch import monitoring_actions_enabled, monitoring_events
-    if not self.CP.notCar and monitoring_actions_enabled():
-      dm_state = self.sm['driverMonitoringState']
+    # Handle DM
+    if not self.CP.notCar:
       # Block engaging until lockout times out or ignition reset
-      if dm_state.lockout and not self.dm_lockout_set:
+      if self.sm['driverMonitoringState'].lockout and not self.dm_lockout_set:
         self.params.put_bool("DriverTooDistracted", True)
         self.dm_lockout_set = True
-      elif not dm_state.lockout and self.dm_lockout_set:
+      elif not self.sm['driverMonitoringState'].lockout and self.dm_lockout_set:
         self.params.remove("DriverTooDistracted")
         self.dm_lockout_set = False
-      vision_dm = dm_state.activePolicy == MonitoringPolicy.vision
-      for name in monitoring_events(dm_state.alertLevel, vision_dm, dm_state.lockout, dm_state.alwaysOnLockout):
-        self.events.add(getattr(EventName, name))
+      # No entry conditions
+      if self.sm['driverMonitoringState'].lockout or self.sm['driverMonitoringState'].alwaysOnLockout:
+        self.events.add(EventName.tooDistracted)
+      # Alerts
+      vision_dm = self.sm['driverMonitoringState'].activePolicy == MonitoringPolicy.vision
+      if self.sm['driverMonitoringState'].alertLevel == AlertLevel.one:
+        self.events.add(EventName.driverDistracted1 if vision_dm else EventName.driverUnresponsive1)
+      elif self.sm['driverMonitoringState'].alertLevel == AlertLevel.two:
+        self.events.add(EventName.driverDistracted2 if vision_dm else EventName.driverUnresponsive2)
+      elif self.sm['driverMonitoringState'].alertLevel == AlertLevel.three:
+        self.events.add(EventName.driverDistracted3 if vision_dm else EventName.driverUnresponsive3)
       # Warn consistent DM uncertainty
-      if dm_state.visionPolicyState.uncertainOffroadAlertPercent >= 100 and not self.dm_uncertain_alerted:
+      if self.sm['driverMonitoringState'].visionPolicyState.uncertainOffroadAlertPercent >= 100 and not self.dm_uncertain_alerted:
         set_offroad_alert("Offroad_DriverMonitoringUncertain", True)
         self.dm_uncertain_alerted = True
 
