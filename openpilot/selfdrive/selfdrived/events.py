@@ -391,6 +391,54 @@ def invalid_lkas_setting_alert(CP: car.CarParams, CS: car.CarState, sm: messagin
   return NormalPermanentAlert("Invalid LKAS setting", text)
 
 
+# ********** Intel compute node (intel_chestnut openpilot_overlay patch 0009) **********
+# Text, status and sound come from intel_chestnut.hmi; the priority is capped here at Priority.LOWER, below every stock
+# driver-monitoring, steering-limit and collision alert (Priority.LOW and above), so the AlertManager always shows those instead.
+INTEL_SOUNDS = {"none": AudibleAlert.none, "prompt": AudibleAlert.prompt, "promptRepeat": AudibleAlert.promptRepeat}
+INTEL_STATUS = {"normal": AlertStatus.normal, "userPrompt": AlertStatus.userPrompt, "critical": AlertStatus.critical}
+
+
+def intel_node_alert(name: str, priority: Priority) -> AlertCallbackType:
+  def func(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+    try:
+      from intel_chestnut.hmi import alert_spec
+      spec = alert_spec(name)
+    except Exception:
+      spec = {"text1": "Intel node", "text2": name, "status": "normal", "sound": "none"}
+    return Alert(spec["text1"], spec["text2"], INTEL_STATUS.get(spec["status"], AlertStatus.normal), AlertSize.mid,
+                 min(priority, Priority.LOWER), VisualAlert.none, INTEL_SOUNDS.get(spec["sound"], AudibleAlert.none), .2)
+  return func
+
+
+# Intel node hazard detector (patch 0011, D-24): text and sound from intel_chestnut.hazard_hmi. Critical is capped at Priority.HIGH,
+# below openpilot's own collision warning, the stock collision / emergency-brake alerts and every immediate-disable alert (HIGHEST);
+# selfdrived drops a warning under any stock alert of Priority.LOW or higher, a critical under any safety-critical one (D-33,
+# hazard_hmi.keep_alert: it covers only minor prompts such as the steering-limit prompt).
+INTEL_HAZARD_SOUNDS = {"none": AudibleAlert.none, "warningSoft": AudibleAlert.warningSoft}
+
+
+def intel_hazard_alert(name: str, priority: Priority, size: AlertSize) -> AlertCallbackType:
+  def func(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+    try:
+      from intel_chestnut.hazard_hmi import alert_spec
+      spec = alert_spec(name)
+    except Exception:
+      spec = {"text1": "OBSTACLE AHEAD", "text2": "", "status": "userPrompt", "sound": "none"}
+    return Alert(spec["text1"], spec["text2"], INTEL_STATUS.get(spec["status"], AlertStatus.normal), size,
+                 min(priority, Priority.HIGH), VisualAlert.none, INTEL_HAZARD_SOUNDS.get(spec["sound"], AudibleAlert.none), .2)
+  return func
+
+
+# lateral only up to 80 mph (patch 0010, D-26): same cap, below every stock safety alert
+def speed_cap_alert(kind: str) -> AlertCallbackType:
+  def func(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+    from openpilot.selfdrive.controls.lib.speed_cap import alert_spec
+    spec = alert_spec(kind)
+    return Alert(spec["text1"], spec["text2"], INTEL_STATUS[spec["status"]], AlertSize.mid, Priority.LOWER, VisualAlert.none,
+                 INTEL_SOUNDS[spec["sound"]], .2)
+  return func
+
+
 
 EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
   # ********** events with no alerts **********
@@ -418,6 +466,49 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
   EventName.bigModelFailed: {
     ET.SOFT_DISABLE: soft_disable_alert("Big Model Failed"),
     ET.PERMANENT: NormalPermanentAlert("Big Model Failed ", "Restart the car to retry,\nsmall model is still available", duration=20.),
+  },
+
+  # informational only: no enable / no-entry / disable types, so they never change the engagement state
+  EventName.intelNodeFallback: {
+    ET.PERMANENT: intel_node_alert("intelNodeFallback", Priority.LOWER),
+  },
+
+  EventName.intelNodeRestored: {
+    ET.PERMANENT: intel_node_alert("intelNodeRestored", Priority.LOWER),
+  },
+
+  EventName.intelDriverAlert: {
+    ET.WARNING: intel_node_alert("intelDriverAlert", Priority.LOWER),
+  },
+
+  EventName.intelInterventionPrompt: {
+    ET.PERMANENT: intel_node_alert("intelInterventionPrompt", Priority.LOWEST),
+  },
+
+  # shown in every state (engaged or not): they warn, they never change the engagement state
+  EventName.intelHazardCritical: {
+    ET.PERMANENT: intel_hazard_alert("intelHazardCritical", Priority.HIGH, AlertSize.full),
+  },
+
+  EventName.intelHazardWarning: {
+    ET.PERMANENT: intel_hazard_alert("intelHazardWarning", Priority.MID, AlertSize.mid),
+  },
+
+  EventName.intelHazardUnavailable: {
+    ET.PERMANENT: intel_hazard_alert("intelHazardUnavailable", Priority.LOWEST, AlertSize.small),
+  },
+
+  # lateral only: openpilot stays enabled and the stock ACC is never cancelled, so no no-entry / disable types here
+  EventName.speedCapTakeOver: {
+    ET.WARNING: speed_cap_alert("takeover"),
+  },
+
+  EventName.speedCapSteerOff: {
+    ET.WARNING: speed_cap_alert("off"),
+  },
+
+  EventName.speedCapResumed: {
+    ET.WARNING: speed_cap_alert("resumed"),
   },
 
   EventName.lateralManeuver: {

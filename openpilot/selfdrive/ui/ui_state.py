@@ -15,6 +15,7 @@ from openpilot.system.ui.lib.application import gui_app
 from openpilot.common.hardware import HARDWARE, PC
 from openpilot.common.hardware.usb import cable_connected, get_usb_state, is_chestnut_usb_id, usb_host_connected
 from openpilot.selfdrive.modeld.helpers import chestnut_compiled
+from openpilot.selfdrive.modeld.intel_node_config import hide_cable_gpu_icon, read_intel_node, ui_chestnut_present
 from openpilot.selfdrive.selfdrived.alertmanager import OFFROAD_ALERTS
 
 BACKLIGHT_OFFROAD = 65 if HARDWARE.get_device_type() == "mici" else 50
@@ -217,7 +218,10 @@ class UIState:
       if self.started:
         self._started_frame = self.sm.frame
         self.started_time = time.monotonic()
-        self.chestnut_present = self.sm["deviceState"].chestnutPresent or (self.chestnut_compiled and self.usb_connected and not usb_host_connected())
+        # USB id only while the Intel node is in use. A bare AUX cable must not latch a chestnut
+        # (that latch turns the GPU icon green, then orange, and raises Big Model Failed).
+        self.chestnut_present = ui_chestnut_present(bool(self.sm["deviceState"].chestnutPresent), self.chestnut_compiled,
+                                                    self.usb_connected, usb_host_connected(), read_intel_node())
 
       for callback in self._offroad_transition_callbacks:
         callback()
@@ -285,6 +289,14 @@ class UIState:
         self.usb_connected = False
         self.usb_connected_ts = None
         self.usb_unknown = False
+
+    # Stock treats a new AUX cable as a chestnut for ~10 s (green GPU icon) before calling it unknown.
+    # On this build that cable is the X9 adapter. Do not light the chestnut icon for it. A real chestnut USB id still does.
+    if cable_connected() and hide_cable_gpu_icon(read_intel_node(), any(
+        is_chestnut_usb_id(d["vendorId"], d["productId"], True) for d in get_usb_state())):
+      self.usb_connected = False
+      self.usb_unknown = False
+      self.usb_connected_ts = None
 
 
 class Device:

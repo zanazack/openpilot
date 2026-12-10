@@ -44,6 +44,7 @@ from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_driving_model_data, fill_pose_msg, PublishState
 from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
 from openpilot.selfdrive.modeld.helpers import MODELS_DIR, chestnut_present, chestnut_compiled, modeld_pkl_path, load_oob, wait_for_chestnut
+from openpilot.selfdrive.modeld.intel_node_config import read_intel_node, use_local_chestnut, ensure_node_link
 
 SEND_RAW_PRED = os.getenv('SEND_RAW_PRED')
 
@@ -51,6 +52,9 @@ LAT_SMOOTH_SECONDS = 0.0
 LONG_SMOOTH_SECONDS = 0.3
 MIN_LAT_CONTROL_SPEED = 0.3
 BIG_MODEL_TIMEOUT = 60
+# "host:port" of the Intel node. Env INTEL_NODE if set, else /data/intel_node when it
+# has a host:port, else 192.168.77.2:5599. A missing or empty file still uses the X9.
+INTEL_NODE = read_intel_node()
 
 
 def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.ModelDataV2.Action,
@@ -245,8 +249,11 @@ class ModelState:
 def main(demo=False):
   cloudlog.warning("modeld init")
 
-  # a cable is a chestnut on its way, unless a USB host is on it
-  CHESTNUT = chestnut_compiled() and (chestnut_present() or (cable_connected() and not usb_host_connected()))
+  # A real chestnut USB id uses the local model. A bare AUX cable is the X9 link, not a chestnut, while INTEL_NODE is set.
+  CHESTNUT = use_local_chestnut(chestnut_compiled(), chestnut_present(), cable_connected(), usb_host_connected(), INTEL_NODE)
+  if INTEL_NODE and not CHESTNUT:
+    # comma side of the X9 link: nothing else sets 192.168.77.1 on this device
+    cloudlog.warning(f"intel node link: {ensure_node_link()}")
   if CHESTNUT:
     from tinygrad.runtime.ops_amd import AMDDevice
     AMDDevice.wait_timeout_ms = 3000
@@ -311,6 +318,13 @@ def main(demo=False):
   if model is None:
     model = small_model
   assert model is not None
+  intel_model = None
+  if INTEL_NODE and not CHESTNUT:
+    try:
+      from openpilot.selfdrive.modeld.intel_remote import IntelRemoteModelState
+      intel_model = IntelRemoteModelState(cam_w, cam_h, INTEL_NODE, small_model, connect=False)  # attaches in the background
+    except Exception:
+      cloudlog.exception("intel node unavailable, using on-device model")
   params.put_bool("ChestnutLoading", False)
   cloudlog.warning(f"models loaded in {time.monotonic() - st:.1f}s, modeld starting")
 
@@ -430,6 +444,13 @@ def main(demo=False):
       'action_t': np.array([lat_action_t, long_action_t], dtype=np.float32),
     }
 
+    if intel_model is not None and model is not intel_model and intel_model.try_recover():
+      model = intel_model  # node is back: leave the on-device fallback model
+      run_count = 0
+    if intel_model is not None:
+      intel_model.frame_ids = (meta_main.frame_id, meta_extra.frame_id)  # node: frozen camera vs. the same frame sent twice
+      intel_model.capture_ns = meta_main.timestamp_eof  # camera capture time, sent as-is in the INFER header (observe-only)
+
     mt1 = time.perf_counter()
     try:
       send_chestnut = (chestnut_state is not None and
@@ -440,7 +461,10 @@ def main(demo=False):
         raise
       # fallback to small model
       cloudlog.exception("big model failed, fall back to small")
-      params.put_bool("ChestnutActive", False)
+      if model is intel_model:
+        intel_model.note_fallback()  # the reason is on screen (intelNodeFallback); not a big-model failure, so no soft disable
+      else:
+        params.put_bool("ChestnutActive", False)
       model = small_model
       assert model is not None
       if chestnut_state is not None:
@@ -463,6 +487,8 @@ def main(demo=False):
                      publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
                      frame_drop_ratio, meta_main.timestamp_eof, model_execution_time, extrinsics_calibration_seen)
       modelv2_send.modelV2.big = model.chestnut
+      if intel_model is not None:
+        intel_model.note_publish(model is intel_model, meta_main.frame_id)  # logs the first on-device modelV2 after a fallback
 
       desire_state = modelv2_send.modelV2.meta.desireState
       l_lane_change_prob = desire_state[log.Desire.laneChangeLeft]

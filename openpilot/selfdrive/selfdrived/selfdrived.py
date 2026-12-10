@@ -17,11 +17,21 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.common.gps import get_gps_location_service
 
 from openpilot.selfdrive.car.car_events import CarEvents
+from openpilot.selfdrive.controls.lib.parking_mode import PARKING_SIGNAL_BUTTON, ParkingEngagement, drop_events, now_ns, parking_supported
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 from openpilot.selfdrive.selfdrived.events import Events, ET
 from openpilot.selfdrive.selfdrived.helpers import ExcessiveActuationCheck
 from openpilot.selfdrive.selfdrived.state import StateMachine
 from openpilot.selfdrive.selfdrived.alertmanager import AlertManager, set_offroad_alert
+try:
+  from intel_chestnut.hmi import HmiReader
+except ImportError:  # no Intel node overlay files: no node alerts
+  HmiReader = None
+try:
+  from intel_chestnut.hazard_hmi import HazardReader, keep_alert
+except ImportError:  # no Intel node overlay files: no hazard alerts
+  HazardReader = None
+from openpilot.selfdrive.controls.lib.speed_cap import BLOCKED, RAMP, TAKEOVER, SpeedCap, speed_cap_enabled
 
 from openpilot.common.version import get_build_metadata
 from openpilot.common.hardware import HARDWARE
@@ -61,6 +71,7 @@ class SelfdriveD:
       self.CP = CP
 
     self.car_events = CarEvents(self.CP)
+    self.parking = ParkingEngagement() if parking_supported(self.CP) else None
 
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
@@ -112,6 +123,9 @@ class SelfdriveD:
     self.CS_prev = car.CarState.new_message()
     self.AM = AlertManager()
     self.events = Events()
+    self.intel_hmi = HmiReader() if HmiReader is not None else None
+    self.intel_hazard = HazardReader() if HazardReader is not None else None
+    self.speed_cap = SpeedCap() if speed_cap_enabled() else None  # alerts only; controlsd's copy holds lateral off
 
     self.initialized = False
     self.enabled = False
@@ -241,6 +255,22 @@ class SelfdriveD:
     if CS.canValid:
       car_events = self.car_events.update(CS, self.CS_prev, self.sm['carControl']).to_msg()
       self.events.add_from_msg(car_events)
+
+      if self.parking is not None:
+        gear_dir = 1 if CS.gearShifter == car.CarState.GearShifter.drive else -1 if CS.gearShifter == car.CarState.GearShifter.reverse else 0
+        signal = any(be.pressed and be.type == getattr(ButtonType, PARKING_SIGNAL_BUTTON) for be in CS.buttonEvents)
+        park = self.parking.update(now_ns(), self.enabled, CS.cruiseState.enabled, CS.standstill, CS.vEgo, gear_dir,
+                                   signal, CS.gasPressed, CS.steeringTorque)
+        if park.suppress_reverse:
+          drop_events(self.events, (EventName.reverseGear, EventName.wrongGear))
+        if park.suppress_pcm:
+          drop_events(self.events, (EventName.pcmDisable,))
+        if park.engage:
+          self.events.add(EventName.buttonEnable)
+        if park.cancel:
+          self.events.add(EventName.buttonCancel)
+        if park.reason:
+          cloudlog.event("parking", reason=park.reason)
 
       if self.CP.notCar:
         # wait for everything to init first
@@ -469,6 +499,50 @@ class SelfdriveD:
         self.params.put('LongitudinalPersonality', self.personality)
         self.events.add(EventName.personalityChanged)
 
+    self.update_intel_node_events(CS)
+    self.update_speed_cap_events(CS)
+    self.update_intel_hazard_events()
+
+  def update_intel_hazard_events(self):
+    """Intel node hazard detector (patch 0011, D-24): alerts only, never a brake; any failure turns them off, never selfdrived."""
+    if self.intel_hazard is None:
+      return
+    try:
+      for name in self.intel_hazard.update(time.monotonic()):
+        self.events.add(getattr(EventName, name))
+    except Exception:
+      cloudlog.exception("intel hazard alerts failed; turned off")
+      self.intel_hazard = None
+
+  def update_speed_cap_events(self, CS):
+    """D-26 alerts, fed with controlsd's actual lateral state; all at Priority.LOWER. A failure turns the alerts off, not the cap."""
+    if self.speed_cap is None:
+      return
+    try:
+      cap = self.speed_cap.update(self.sm.frame * DT_CTRL, CS.vEgo, True, lat_prev=self.sm['carControl'].latActive)
+      if cap.phase in (TAKEOVER, RAMP):
+        self.events.add(EventName.speedCapTakeOver)
+      elif cap.phase == BLOCKED:
+        self.events.add(EventName.speedCapSteerOff)
+      elif cap.resumed:
+        self.events.add(EventName.speedCapResumed)
+    except Exception:
+      cloudlog.exception("speed cap alerts failed; turned off")
+      self.speed_cap = None
+
+  def update_intel_node_events(self, CS):
+    """Intel node driver alerts (patch 0009), all at Priority.LOWER or below; any failure turns them off, never selfdrived."""
+    if self.intel_hmi is None:
+      return
+    try:
+      cur = self.AM.current_alert
+      other = cur.alert_size != log.SelfdriveState.AlertSize.none and not cur.alert_type.startswith("intelInterventionPrompt")
+      for name in self.intel_hmi.update(time.monotonic(), CS.standstill or abs(CS.vEgo) < 0.05, other):
+        self.events.add(getattr(EventName, name))
+    except Exception:
+      cloudlog.exception("intel node alerts failed; turned off")
+      self.intel_hmi = None
+
   def data_sample(self):
     _car_state = messaging.recv_one(self.car_state_sock)
     CS = _car_state.carState if _car_state else self.CS_prev
@@ -526,6 +600,9 @@ class SelfdriveD:
     pers = LONGITUDINAL_PERSONALITY_MAP[self.personality]
     alerts = self.events.create_alerts(self.state_machine.current_alert_types, [self.CP, CS, self.sm, self.is_metric,
                                                                                 self.state_machine.soft_disable_timer, pers])
+    if self.intel_hazard is not None:  # D-33: a hazard alert never covers a safety-critical stock alert
+      every = alerts
+      alerts = [a for a in alerts if not a.alert_type.startswith("intelHazard") or keep_alert(a, every)]
     self.AM.add_many(self.sm.frame, alerts)
     self.AM.process_alerts(self.sm.frame, clear_event_types)
 
