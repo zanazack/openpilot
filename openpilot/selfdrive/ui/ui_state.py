@@ -16,6 +16,44 @@ from openpilot.common.hardware import HARDWARE, PC
 from openpilot.common.hardware.usb import cable_connected, get_usb_state, is_chestnut_usb_id, usb_host_connected
 from openpilot.selfdrive.modeld.helpers import chestnut_compiled
 from openpilot.selfdrive.modeld.intel_node_config import hide_cable_gpu_icon, read_intel_node, ui_chestnut_present
+
+import threading as _threading
+
+
+class _UsbPoller:
+  """USB sysfs reads (manufacturer/product) take the USB device lock and can block for seconds.
+  Never do them on the UI thread: poll in the background and let the UI read cached values."""
+  def __init__(self, period: float = 2.0):
+    self._period = period
+    self._hide = False
+    self._host = False
+    self._started = False
+
+  def _run(self):
+    while True:
+      try:
+        self._host = bool(usb_host_connected())
+        self._hide = bool(cable_connected() and hide_cable_gpu_icon(read_intel_node(), any(
+          is_chestnut_usb_id(d["vendorId"], d["productId"], True) for d in get_usb_state())))
+      except Exception:
+        pass
+      time.sleep(self._period)
+
+  def _ensure(self):
+    if not self._started:
+      self._started = True
+      _threading.Thread(target=self._run, name="ui_usb_poll", daemon=True).start()
+
+  def hide_cable_icon(self) -> bool:
+    self._ensure()
+    return self._hide
+
+  def usb_host(self) -> bool:
+    self._ensure()
+    return self._host
+
+
+_USB_POLL = _UsbPoller()
 from openpilot.selfdrive.selfdrived.alertmanager import OFFROAD_ALERTS
 
 BACKLIGHT_OFFROAD = 65 if HARDWARE.get_device_type() == "mici" else 50
@@ -221,7 +259,7 @@ class UIState:
         # USB id only while the Intel node is in use. A bare AUX cable must not latch a chestnut
         # (that latch turns the GPU icon green, then orange, and raises Big Model Failed).
         self.chestnut_present = ui_chestnut_present(bool(self.sm["deviceState"].chestnutPresent), self.chestnut_compiled,
-                                                    self.usb_connected, usb_host_connected(), read_intel_node())
+                                                    self.usb_connected, _USB_POLL.usb_host(), read_intel_node())
 
       for callback in self._offroad_transition_callbacks:
         callback()
@@ -292,8 +330,7 @@ class UIState:
 
     # Stock treats a new AUX cable as a chestnut for ~10 s (green GPU icon) before calling it unknown.
     # On this build that cable is the X9 adapter. Do not light the chestnut icon for it. A real chestnut USB id still does.
-    if cable_connected() and hide_cable_gpu_icon(read_intel_node(), any(
-        is_chestnut_usb_id(d["vendorId"], d["productId"], True) for d in get_usb_state())):
+    if _USB_POLL.hide_cable_icon():
       self.usb_connected = False
       self.usb_unknown = False
       self.usb_connected_ts = None
