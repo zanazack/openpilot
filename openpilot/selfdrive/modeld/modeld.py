@@ -450,6 +450,8 @@ def main(demo=False):
     if intel_model is not None:
       intel_model.frame_ids = (meta_main.frame_id, meta_extra.frame_id)  # node: frozen camera vs. the same frame sent twice
       intel_model.capture_ns = meta_main.timestamp_eof  # camera capture time, sent as-is in the INFER header (observe-only)
+      if model is not intel_model:  # shadow warm-up after an attach: the node gets this frame, its result is not used
+        intel_model.shadow_frame(bufs, transforms, inputs)
 
     mt1 = time.perf_counter()
     try:

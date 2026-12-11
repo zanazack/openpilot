@@ -65,6 +65,17 @@ HELLO_DEFAULT_DEADLINE_MS = 35.0
 SENSOR_PORT = int(os.getenv("INTEL_NODE_SENSOR_PORT", "5601"))
 ANSWER_POLL_S = 0.5
 
+# Shadow warm-up (every attach and re-attach). The attach resets the node's recurrent state, and a cold state's first plans are
+# not yet the model's view of the road: switching to them at once is what made "plan jumped" right after an attach, the trip,
+# the cooldown and the next reset. So after the reset the node gets the real frames while the on-device model stays in
+# control; its results are checked, never used, and an integrity code then does not trip the governor. The switch happens
+# once SHADOW_MIN_FRAMES frames went out and the last SHADOW_CLEAN_FRAMES came back clean (in time, finite, no integrity
+# code); past SHADOW_MAX_FRAMES without that the node is held off by the cooldown and probed again. After the switch every
+# check applies exactly as before. INTEL_NODE_SHADOW_FRAMES=0 restores the immediate switch.
+SHADOW_MIN_FRAMES = int(os.getenv("INTEL_NODE_SHADOW_FRAMES", "60"))  # 3 s at 20 Hz
+SHADOW_CLEAN_FRAMES = 10
+SHADOW_MAX_FRAMES = 200  # 10 s
+
 
 class IntelNodeUnavailable(RuntimeError):
   pass
@@ -275,6 +286,10 @@ class IntelRemoteModelState:
     cloudlog.warning(f"intel node clock offset {off['offset_ms']:+.3f} ms +- {off['error_bound_ms']:.3f} ms ({CLOCK_OFFSET_CLOCKS}; "
                      f"comma realtime valid: {common['clock_realtime_valid']}; best of {off['samples']} PINGs; observation only)")
 
+  _shadow_n = -1  # shadow frames answered since the last attach; -1: not warming up
+  _shadow_clean = 0  # consecutive clean shadow results
+  _shadow_job = None  # the thread waiting on the node's answer to the last shadow frame
+
   def try_recover(self) -> bool:
     """While modeld runs the on-device model (from the start, or after a fallback): True once the node is (back) and attached.
 
@@ -287,9 +302,16 @@ class IntelRemoteModelState:
       self._recovered.clear()
       self.client.reset_state()
       self.prev_desire[:] = 0
+      if SHADOW_MIN_FRAMES > 0:  # cold recurrent state: warm it on real frames first, the on-device model stays in control
+        self._shadow_n, self._shadow_clean, self._shadow_job = 0, 0, None
+        cloudlog.warning("intel node attached; shadow warm-up before switching from the on-device model")
+        self._hmi_tick()
+        return False
       cloudlog.warning("intel node attached; switching from the on-device model")
       self.hmi.attached()
       return True
+    if self._shadow_n >= 0:
+      return self._shadow_ready()
     if self.geom_problem:
       self.hmi.fallback("error", self.geom_problem)
       self._hmi_tick()
@@ -345,6 +367,94 @@ class IntelRemoteModelState:
         backoff = min(backoff * 2, PROBE_MAX_S)
     finally:
       self._probing = False
+
+  def shadow_frame(self, bufs: Mapping, transforms: dict, inputs: dict) -> None:
+    """modeld calls this for every frame the on-device model runs. During the shadow warm-up after an attach the frame also goes
+    to the node, so its recurrent state settles on the real road; the answer is only checked, never used. Never raises."""
+    if self._shadow_n < 0:
+      return
+    try:
+      job = self._shadow_job
+      if job is not None and job.is_alive():  # the node has not answered the last frame yet: this one is not sent, not clean
+        self._shadow_clean = 0
+        return
+      dst_frames = self.small.frames if self.warped else self.frames
+      dst_tfm = self.small.npy['tfm'] if self.warped else self.tfm
+      self.hazard.before_frame()
+      for i, key in enumerate(self.vision_input_names):
+        np.copyto(dst_frames[i], np.frombuffer(bufs[key].data, dtype=np.uint8, count=self.geom.size))
+        dst_tfm[i] = transforms[key]
+      desire = np.where(inputs['desire_pulse'] - self.prev_desire > .99, inputs['desire_pulse'], 0)
+      desire[0] = 0
+      self.prev_desire[:] = inputs['desire_pulse']
+      # copies: the on-device model warps into the same buffers right after this, while the node's answer is awaited
+      tensors = {k: np.array(v, copy=True) for k, v in self._frame_tensors().items()}
+      job = threading.Thread(target=self._shadow_infer, daemon=True,
+                             args=(tensors, desire.astype(np.float32), np.array(inputs['traffic_convention'], dtype=np.float32),
+                                   np.array(inputs['action_t'], dtype=np.float32), self._capture_header()))
+      self._shadow_job = job
+      job.start()
+    except Exception as e:  # the on-device model must run this frame whatever happened here
+      self._shadow_end(f"shadow frame failed: {type(e).__name__}: {e}", trip=True)
+
+  def _shadow_infer(self, tensors, desire, traffic_convention, action_t, capture_ns) -> None:
+    try:
+      out, _ = self.client.infer({**tensors, 'desire': desire, 'traffic_convention': traffic_convention, 'action_t': action_t},
+                                 deadline_s=self.deadline_s, trim=TRIM_REPLY, capture_ns=capture_ns)
+    except (DeadlineExceeded, NodeError) as e:  # slow or refused frame: not clean, the warm-up goes on
+      self._shadow_note(False, f"{type(e).__name__}: {e}")
+      return
+    except Exception as e:  # link lost or corrupted: probe again
+      self._shadow_end(f"link: {type(e).__name__}: {e}", trip=False)
+      return
+    vec = out.get('outputs')
+    if vec is None or vec.size != self.n_outputs:
+      self._shadow_end(f"node RESULT malformed: outputs {None if vec is None else vec.shape}, contract {self.n_outputs}", trip=True)
+      return
+    if not np.all(np.isfinite(vec)):
+      self._shadow_note(False, "node output not finite")
+      return
+    code = int(np.asarray(out["integrity"]).reshape(-1)[0]) if "integrity" in out else 0
+    self._shadow_note(code == 0, CODE_KIND.get(code, f"code {code}") if code else "")
+
+  def _shadow_note(self, clean: bool, why: str) -> None:
+    n = self._shadow_n
+    if n < 0:
+      return
+    n += 1
+    if clean:
+      self._shadow_clean += 1
+    else:
+      self._shadow_clean = 0
+      cloudlog.warning(f"intel node shadow frame {n}: {why} (result not used)")
+    self._shadow_n = n
+    if n >= SHADOW_MAX_FRAMES and not self._shadow_settled():
+      self._shadow_end(f"not settled after {n} shadow frames", trip=True)
+
+  def _shadow_settled(self) -> bool:
+    return self._shadow_n >= SHADOW_MIN_FRAMES and self._shadow_clean >= SHADOW_CLEAN_FRAMES
+
+  def _shadow_end(self, reason: str, trip: bool) -> None:
+    """Warm-up abandoned: stay on the on-device model; try_recover probes again (after the cooldown when tripped)."""
+    cloudlog.error(f"intel node shadow warm-up ended, on-device model stays: {reason}")
+    self._shadow_n = -1
+    self.client.close()
+    if trip:
+      self.governor.trip()
+
+  def _shadow_ready(self) -> bool:
+    self._hmi_tick()
+    job = self._shadow_job
+    if job is not None and job.is_alive():
+      return False
+    if not self._shadow_settled():
+      return False
+    n = self._shadow_n
+    self._shadow_n, self._shadow_job = -1, None
+    self.governor.reset()
+    cloudlog.warning(f"intel node attached; switching from the on-device model (warm after {n} shadow frames)")
+    self.hmi.attached()
+    return True
 
   def run(self, bufs: Mapping, transforms: dict, inputs: dict, after_enqueue=None):
     """One frame on the node. Any exception is modeld's fallback to the on-device model: its reason and time are kept (G-02) and
