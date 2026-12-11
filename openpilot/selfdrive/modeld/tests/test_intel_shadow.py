@@ -113,10 +113,16 @@ def t_shadow_output_never_published_and_no_alert():
 
 def t_integrity_code_in_warmup_does_not_trip_and_delays_switch():
   o = make()
-  o.client.script = ["ok"] * 54 + ["code"]
+  o.client.script = ["ok"] * (mod.SHADOW_MIN_FRAMES - 6) + ["code"]  # the code lands 5 frames before the minimum
   run_until_switch(o)
   assert o.governor.trips == 0
-  assert len(o.client.sent) == 55 + mod.SHADOW_CLEAN_FRAMES, len(o.client.sent)
+  assert len(o.client.sent) == (mod.SHADOW_MIN_FRAMES - 5) + mod.SHADOW_CLEAN_FRAMES, len(o.client.sent)
+
+
+def t_default_min_covers_the_node_monitor_warmup():
+    """Every clean frame the switch counts comes after the node's OutputMonitor armed its plan checks (61st / 62nd frame)."""
+    if mod.os.getenv("INTEL_NODE_SHADOW_FRAMES") is None:
+        assert DEFAULTS[0] == mod.NODE_MONITOR_WARMUP + 1 + mod.SHADOW_CLEAN_FRAMES == 71, DEFAULTS
 
 
 def t_never_settles_ends_with_trip_and_close():
@@ -136,9 +142,9 @@ def t_link_drop_ends_without_trip():
 
 def t_late_and_nan_are_not_clean_but_continue():
   o = make()
-  o.client.script = ["ok"] * 50 + ["late"] * 3 + ["nan"] * 3
+  o.client.script = ["ok"] * (mod.SHADOW_MIN_FRAMES - 10) + ["late"] * 3 + ["nan"] * 3  # last bad frame 4 before the minimum
   run_until_switch(o)
-  assert o.governor.trips == 0 and len(o.client.sent) == 56 + mod.SHADOW_CLEAN_FRAMES
+  assert o.governor.trips == 0 and len(o.client.sent) == (mod.SHADOW_MIN_FRAMES - 4) + mod.SHADOW_CLEAN_FRAMES
 
 
 def t_busy_node_frame_not_sent_and_not_clean():

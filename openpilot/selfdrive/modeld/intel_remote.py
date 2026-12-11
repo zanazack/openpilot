@@ -72,8 +72,13 @@ ANSWER_POLL_S = 0.5
 # once SHADOW_MIN_FRAMES frames went out and the last SHADOW_CLEAN_FRAMES came back clean (in time, finite, no integrity
 # code); past SHADOW_MAX_FRAMES without that the node is held off by the cooldown and probed again. After the switch every
 # check applies exactly as before. INTEL_NODE_SHADOW_FRAMES=0 restores the immediate switch.
-SHADOW_MIN_FRAMES = int(os.getenv("INTEL_NODE_SHADOW_FRAMES", "60"))  # 3 s at 20 Hz
 SHADOW_CLEAN_FRAMES = 10
+# The node's OutputMonitor (intel_chestnut.safety, warmup 60) arms plan_backward and state_drift on a session's 61st frame and
+# plan_jump on its 62nd (it scores frame-to-frame changes). 60 + 1 + SHADOW_CLEAN_FRAMES puts every clean frame after that, so "clean"
+# includes the node's plan checks, not only timing and finiteness. Cold-state plans stayed backward for 32 frames after a reset on the
+# truck (flight_20261210_223904): 71 frames is 2.2x that.
+NODE_MONITOR_WARMUP = 60
+SHADOW_MIN_FRAMES = int(os.getenv("INTEL_NODE_SHADOW_FRAMES", str(NODE_MONITOR_WARMUP + 1 + SHADOW_CLEAN_FRAMES)))  # 71: 3.55 s at 20 Hz
 SHADOW_MAX_FRAMES = 200  # 10 s
 
 
